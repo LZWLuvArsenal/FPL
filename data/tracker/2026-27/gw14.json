@@ -1,0 +1,145 @@
+{
+  "id": "dccbb36f-434d-4dc0-a492-89ec3799e253",
+  "saved_at": "2026-12-04T15:18:30.608108+00:00",
+  "start_gw": 14,
+  "budget": 100.0,
+  "total_cost": 98.2,
+  "source": "auto",
+  "players": [
+    {
+      "id": 109,
+      "name": "Verbruggen",
+      "team_short": "BHA",
+      "position": "GKP",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 529,
+      "name": "Roefs",
+      "team_short": "SUN",
+      "position": "GKP",
+      "is_starter": false,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 334,
+      "name": "Muharemovi\u0107",
+      "team_short": "LEE",
+      "position": "DEF",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 332,
+      "name": "Justin",
+      "team_short": "LEE",
+      "position": "DEF",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 330,
+      "name": "Bogle",
+      "team_short": "LEE",
+      "position": "DEF",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 566,
+      "name": "Silva",
+      "team_short": "BOU",
+      "position": "DEF",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 230,
+      "name": "Branthwaite",
+      "team_short": "EVE",
+      "position": "DEF",
+      "is_starter": false,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 427,
+      "name": "Mbeumo",
+      "team_short": "MUN",
+      "position": "MID",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 124,
+      "name": "Gro\u00df",
+      "team_short": "BHA",
+      "position": "MID",
+      "is_starter": false,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 68,
+      "name": "Tavernier",
+      "team_short": "BOU",
+      "position": "MID",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 453,
+      "name": "Barnes",
+      "team_short": "NEW",
+      "position": "MID",
+      "is_starter": false,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 366,
+      "name": "Wirtz",
+      "team_short": "LIV",
+      "position": "MID",
+      "is_starter": true,
+      "is_captain": true,
+      "is_vice": false
+    },
+    {
+      "id": 249,
+      "name": "Barry",
+      "team_short": "EVE",
+      "position": "FWD",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 79,
+      "name": "Evanilson",
+      "team_short": "BOU",
+      "position": "FWD",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": false
+    },
+    {
+      "id": 411,
+      "name": "Haaland",
+      "team_short": "MCI",
+      "position": "FWD",
+      "is_starter": true,
+      "is_captain": false,
+      "is_vice": true
+    }
+  ]
+}
