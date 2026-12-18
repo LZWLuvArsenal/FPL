@@ -23,6 +23,9 @@ jobs:
           python-version: "3.12"
       - run: pip install pandas requests
       - run: python scripts/snapshot.py
+      # Head-to-head archive: a no-op until a newly finished season is missing (i.e. once a year, after the reset).
+      - run: python scripts/build_history.py
+        continue-on-error: true
       # Once per gameweek (skips files already saved): active-manager sample + top 10k, ~15-25 min of API calls.
       - run: python scripts/active_ownership.py
         continue-on-error: true

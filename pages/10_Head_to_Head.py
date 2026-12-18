@@ -3,7 +3,6 @@ from collections import Counter
 
 import pandas as pd
 import plotly.graph_objects as go
-import requests
 import streamlit as st
 
 from src.config import render_sidebar_settings, style_chart
@@ -12,18 +11,15 @@ from src.player_dialog import player_dataframe
 from src.parallel import parallel_map
 from src.section_nav import SectionNav
 from src.team_model import project_match, team_rates, venue_factors
-from src.understat import (
-    current_season,
-    find_player_id,
+from src.h2h_history import (
+    current_season_team_results,
     format_season,
-    get_league_fixtures,
-    get_player_matches,
-    matches_vs_opponent,
-    seasons_since_earliest,
-    team_h2h_matches,
-    understat_team_name,
+    load_player_matches,
+    load_team_results,
+    team_h2h,
+    team_key,
 )
-from src.utils import current_event, next_event, players_df
+from src.utils import current_event, next_event, players_df, season_name
 
 RECENT_MEETINGS = 6
 
@@ -160,270 +156,235 @@ st.caption(
     "fixture for the current campaign, not prior seasons."
 )
 
-nav.section("All-time record (via Understat)", "📚 All-Time")
-st.caption(
-    "Understat.com is an unofficial, third-party stats site (not affiliated with the Premier "
-    "League or FPL) covering every season it has tracked since 2014/15. Players are matched by "
-    "name search, so double-check any surprising or missing row. The player table below only "
-    "shows those with at least one goal or assist against the opponent — pure blanks are omitted."
+nav.section("All-time record", "📚 All-Time")
+
+
+@st.cache_data
+def _archived_results() -> pd.DataFrame:
+    return load_team_results()
+
+
+@st.cache_data
+def _archived_player_matches() -> pd.DataFrame:
+    return load_player_matches()
+
+
+this_season = season_name(bootstrap)
+results = pd.concat(
+    [_archived_results(), current_season_team_results(fixtures, bootstrap["teams"], this_season)],
+    ignore_index=True,
 )
+first_season = format_season(results["season"].min()) if not results.empty else None
+st.caption(
+    f"Every Premier League meeting since {first_season or '1993/94'} (results from football-data.co.uk), "
+    "and player records since 2016/17 (FPL's own match data, archived by the vaastav/Fantasy-Premier-League "
+    "project), plus this season live from the FPL API. Players are matched by their permanent FPL ID, so "
+    "records follow them across transfers. The player table only shows those with at least one goal or "
+    "assist against the opponent — pure blanks are omitted."
+)
+if results.empty:
+    st.warning("The head-to-head archive (data/history/) is missing — run scripts/build_history.py.")
+    st.stop()
 
-if st.checkbox("Load all-time head-to-head record", value=False):
-    home_understat = understat_team_name(team_full[home_id])
-    away_understat = understat_team_name(team_full[away_id])
+home_name, away_name = team_full[home_id], team_full[away_id]
+home_key, away_key = team_key(home_name), team_key(away_name)
 
-    with st.expander("Understat team names used (edit if a club is misspelled/renamed)"):
-        col1, col2 = st.columns(2)
-        home_understat = col1.text_input(f"Name for {team_short[home_id]}", value=home_understat)
-        away_understat = col2.text_input(f"Name for {team_short[away_id]}", value=away_understat)
+st.markdown("#### Team Record (All-Time)")
+team_matches = team_h2h(results, home_key, away_key)
 
-    # Probe once up front: the loops below skip individual failures, which would otherwise turn a
-    # site-wide outage into a misleading "no meetings" / "61 players not matched".
-    try:
-        latest_season = current_season()
-        get_league_fixtures(latest_season)
-    except requests.RequestException as exc:
-        st.error(f"Couldn't load data from understat.com right now: {exc} Try again later.")
-        st.stop()
-
-    st.markdown("#### Team Record (All-Time)")
-    season_list = seasons_since_earliest(latest_season)
-    team_matches = []
-    with st.spinner(f"Checking {len(season_list)} seasons of {home_understat} vs {away_understat}..."):
-        parallel_map(get_league_fixtures, season_list)
-        for s in season_list:
-            try:
-                season_fixtures = get_league_fixtures(s)
-            except requests.RequestException:
-                continue
-            for m in team_h2h_matches(season_fixtures, home_understat, away_understat):
-                team_matches.append({**m, "season": s})
-    team_matches.sort(key=lambda m: m["datetime"])
-
-    if not team_matches:
-        st.info(f"No meetings found between {home_understat} and {away_understat} since {format_season(str(season_list[0]))}.")
-    else:
-        home_wins = draws = away_wins = 0
-        match_rows = []
-        perspective_scores = []
-        for m in team_matches:
-            h_goals, a_goals = int(m["goals"]["h"]), int(m["goals"]["a"])
-            if m["h"]["title"] == home_understat:
-                persp = (h_goals, a_goals)
-            else:
-                persp = (a_goals, h_goals)
-            if persp[0] > persp[1]:
-                home_wins += 1
-            elif persp[0] < persp[1]:
-                away_wins += 1
-            else:
-                draws += 1
-            perspective_scores.append(persp)
-            match_rows.append(
-                {
-                    "Season": format_season(m["season"]),
-                    "Date": m["datetime"][:10],
-                    "Result": f"{m['h']['title']} {h_goals}-{a_goals} {m['a']['title']}",
-                }
-            )
-
-        st.markdown(
-            f'<div style="font-size:1rem; margin-bottom:4px;">'
-            f"{len(team_matches)} meetings since {format_season(season_list[0])}</div>",
-            unsafe_allow_html=True,
+if team_matches.empty:
+    st.info(f"{home_name} and {away_name} haven't met in the Premier League (records go back to {first_season}).")
+else:
+    home_wins = draws = away_wins = 0
+    match_rows = []
+    perspective_scores = []
+    for m in team_matches.itertuples():
+        h_goals, a_goals = int(m.home_goals), int(m.away_goals)
+        home_is_home = m.home_key == home_key
+        persp = (h_goals, a_goals) if home_is_home else (a_goals, h_goals)
+        if persp[0] > persp[1]:
+            home_wins += 1
+        elif persp[0] < persp[1]:
+            away_wins += 1
+        else:
+            draws += 1
+        perspective_scores.append(persp)
+        h_name, a_name = (home_name, away_name) if home_is_home else (away_name, home_name)
+        match_rows.append(
+            {
+                "Season": format_season(m.season),
+                "Date": m.date,
+                "Result": f"{h_name} {h_goals}-{a_goals} {a_name}",
+            }
         )
-        record_fig = go.Figure()
+
+    st.markdown(
+        f'<div style="font-size:1rem; margin-bottom:4px;">'
+        f"{len(team_matches)} meetings since {first_season}</div>",
+        unsafe_allow_html=True,
+    )
+    record_fig = go.Figure()
+    for value, name, color in (
+        (home_wins, f"{home_name} wins", "#e74c3c"),
+        (draws, "Draws", "#95a5a6"),
+        (away_wins, f"{away_name} wins", "#3498db"),
+    ):
         record_fig.add_trace(
             go.Bar(
                 y=["Record"],
-                x=[home_wins],
+                x=[value],
                 orientation="h",
-                name=f"{home_understat} wins",
-                marker_color="#e74c3c",
-                text=[str(home_wins)] if home_wins else [""],
+                name=name,
+                marker_color=color,
+                text=[str(value)] if value else [""],
                 textposition="inside",
                 textfont=dict(size=22, color="white"),
             )
         )
-        record_fig.add_trace(
-            go.Bar(
-                y=["Record"],
-                x=[draws],
-                orientation="h",
-                name="Draws",
-                marker_color="#95a5a6",
-                text=[str(draws)] if draws else [""],
-                textposition="inside",
-                textfont=dict(size=22, color="white"),
-            )
-        )
-        record_fig.add_trace(
-            go.Bar(
-                y=["Record"],
-                x=[away_wins],
-                orientation="h",
-                name=f"{away_understat} wins",
-                marker_color="#3498db",
-                text=[str(away_wins)] if away_wins else [""],
-                textposition="inside",
-                textfont=dict(size=22, color="white"),
-            )
-        )
-        record_fig.update_layout(
-            barmode="stack",
-            height=150,
-            margin=dict(l=10, r=10, t=10, b=10),
-            xaxis=dict(visible=False),
-            yaxis=dict(visible=False),
-            legend=dict(orientation="h", traceorder="normal", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=14)),
-        )
-        style_chart(record_fig)
-        st.plotly_chart(record_fig, width="stretch")
+    record_fig.update_layout(
+        barmode="stack",
+        height=150,
+        margin=dict(l=10, r=10, t=10, b=10),
+        xaxis=dict(visible=False),
+        yaxis=dict(visible=False),
+        legend=dict(orientation="h", traceorder="normal", yanchor="bottom", y=1.02, xanchor="left", x=0, font=dict(size=14)),
+    )
+    style_chart(record_fig)
+    st.plotly_chart(record_fig, width="stretch")
 
-        score_counts = Counter(perspective_scores)
-        common_score, common_n = score_counts.most_common(1)[0]
-        st.markdown(
-            f'<div style="font-size:1.15rem; font-weight:600; margin:4px 0 12px;">'
-            f"Most common scoreline: {home_understat} {common_score[0]}-{common_score[1]} {away_understat} "
-            f'<span style="font-weight:400; opacity:0.75; font-size:1rem;">'
-            f"({common_n} of {len(team_matches)} meetings)</span></div>",
-            unsafe_allow_html=True,
+    score_counts = Counter(perspective_scores)
+    common_score, common_n = score_counts.most_common(1)[0]
+    st.markdown(
+        f'<div style="font-size:1.15rem; font-weight:600; margin:4px 0 12px;">'
+        f"Most common scoreline: {home_name} {common_score[0]}-{common_score[1]} {away_name} "
+        f'<span style="font-weight:400; opacity:0.75; font-size:1rem;">'
+        f"({common_n} of {len(team_matches)} meetings)</span></div>",
+        unsafe_allow_html=True,
+    )
+
+    # Recent form, newest last: the last few meetings, their split, and whatever streak is running.
+    outcomes = ["H" if h > a else "A" if h < a else "D" for h, a in perspective_scores]
+    outcome_color = {"H": "rgba(231, 76, 60, 0.85)", "D": "rgba(149, 165, 166, 0.85)", "A": "rgba(52, 152, 219, 0.85)"}
+    recent_n = min(RECENT_MEETINGS, len(outcomes))
+    recent = list(zip(outcomes, perspective_scores, match_rows))[-recent_n:]
+    chips = "".join(
+        f'<span title="{row["Date"]}: {html.escape(row["Result"])}" style="background:{outcome_color[o]}; '
+        f'color:white; font-weight:700; padding:4px 10px; border-radius:6px; font-size:0.95rem;">{h}-{a}</span>'
+        for o, (h, a), row in recent
+    )
+    split = Counter(o for o, _, _ in recent)
+
+    latest = outcomes[-1]
+    same = next((i for i, o in enumerate(reversed(outcomes)) if o != latest), len(outcomes))
+    streaks = []
+    if same >= 2:
+        streaks.append(
+            f"Last {same} meetings drawn" if latest == "D"
+            else f"{home_name if latest == 'H' else away_name} won the last {same}"
         )
+    for team, loss in ((home_name, "A"), (away_name, "H")):
+        unbeaten = next((i for i, o in enumerate(reversed(outcomes)) if o == loss), len(outcomes))
+        if unbeaten >= 3 and unbeaten > same:
+            streaks.append(f"{team} unbeaten in the last {unbeaten}")
+    streak = " · ".join(streaks)
+    st.markdown(
+        f'<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:0 0 6px;">'
+        f'<span style="font-weight:600; margin-right:4px;">Last {recent_n} (oldest → newest):</span>{chips}</div>'
+        f'<div style="opacity:0.85; margin-bottom:12px;">{html.escape(home_name)} {split["H"]}W · {split["D"]}D · '
+        f'{html.escape(away_name)} {split["A"]}W{f" — <b>{html.escape(streak)}</b>" if streak else ""}</div>',
+        unsafe_allow_html=True,
+    )
 
-        # Recent form, newest last: the last few meetings, their split, and whatever streak is running.
-        outcomes = ["H" if h > a else "A" if h < a else "D" for h, a in perspective_scores]
-        outcome_color = {"H": "rgba(231, 76, 60, 0.85)", "D": "rgba(149, 165, 166, 0.85)", "A": "rgba(52, 152, 219, 0.85)"}
-        recent_n = min(RECENT_MEETINGS, len(outcomes))
-        recent = list(zip(outcomes, perspective_scores, match_rows))[-recent_n:]
-        chips = "".join(
-            f'<span title="{row["Date"]}: {html.escape(row["Result"])}" style="background:{outcome_color[o]}; '
-            f'color:white; font-weight:700; padding:4px 10px; border-radius:6px; font-size:0.95rem;">{h}-{a}</span>'
-            for o, (h, a), row in recent
-        )
-        split = Counter(o for o, _, _ in recent)
-
-        latest = outcomes[-1]
-        same = next((i for i, o in enumerate(reversed(outcomes)) if o != latest), len(outcomes))
-        streaks = []
-        if same >= 2:
-            streaks.append(
-                f"Last {same} meetings drawn" if latest == "D"
-                else f"{home_understat if latest == 'H' else away_understat} won the last {same}"
-            )
-        for team, loss in ((home_understat, "A"), (away_understat, "H")):
-            unbeaten = next((i for i, o in enumerate(reversed(outcomes)) if o == loss), len(outcomes))
-            if unbeaten >= 3 and unbeaten > same:
-                streaks.append(f"{team} unbeaten in the last {unbeaten}")
-        streak = " · ".join(streaks)
-        st.markdown(
-            f'<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin:0 0 6px;">'
-            f'<span style="font-weight:600; margin-right:4px;">Last {recent_n} (oldest → newest):</span>{chips}</div>'
-            f'<div style="opacity:0.85; margin-bottom:12px;">{home_understat} {split["H"]}W · {split["D"]}D · '
-            f'{away_understat} {split["A"]}W{f" — <b>{html.escape(streak)}</b>" if streak else ""}</div>',
-            unsafe_allow_html=True,
-        )
-
-        best_len, best_start, cur_len = 1, 0, 1
-        for i in range(1, len(perspective_scores)):
-            if perspective_scores[i] == perspective_scores[i - 1]:
-                cur_len += 1
-                if cur_len > best_len:
-                    best_len, best_start = cur_len, i - cur_len + 1
-            else:
-                cur_len = 1
-        if best_len >= 3:
-            start_s = match_rows[best_start]["Season"]
-            end_s = match_rows[best_start + best_len - 1]["Season"]
-            score = perspective_scores[best_start]
-            st.caption(
-                f"📈 Trend spotted: {best_len} meetings in a row ended {home_understat} {score[0]}-{score[1]} "
-                f"{away_understat}, from {start_s} to {end_s}."
-            )
-
-        def _color_outcome(row):
-            persp = perspective_scores[row.name]
-            if persp[0] > persp[1]:
-                color = "background-color: rgba(231, 76, 60, 0.18)"
-            elif persp[0] < persp[1]:
-                color = "background-color: rgba(52, 152, 219, 0.18)"
-            else:
-                color = "background-color: rgba(149, 165, 166, 0.18)"
-            return [color] * len(row)
-
-        st.dataframe(
-            pd.DataFrame(match_rows).style.apply(_color_outcome, axis=1), hide_index=True, width="stretch"
-        )
+    best_len, best_start, cur_len = 1, 0, 1
+    for i in range(1, len(perspective_scores)):
+        if perspective_scores[i] == perspective_scores[i - 1]:
+            cur_len += 1
+            if cur_len > best_len:
+                best_len, best_start = cur_len, i - cur_len + 1
+        else:
+            cur_len = 1
+    if best_len >= 3:
+        start_s = match_rows[best_start]["Season"]
+        end_s = match_rows[best_start + best_len - 1]["Season"]
+        score = perspective_scores[best_start]
         st.caption(
-            f"🔴 {home_understat} win · ⚪ Draw · 🔵 {away_understat} win"
+            f"📈 Trend spotted: {best_len} meetings in a row ended {home_name} {score[0]}-{score[1]} "
+            f"{away_name}, from {start_s} to {end_s}."
         )
 
-    st.markdown("#### Player Records (All-Time)")
-    hist_rows = []
-    unmatched = []
-    def _prefetch_understat(p):
-        own_team_understat = home_understat if p["team"] == home_id else away_understat
-        understat_id = find_player_id(p["full_name"], own_team_understat, web_name=p["web_name"])
-        if understat_id:
-            get_player_matches(understat_id)
+    def _color_outcome(row):
+        persp = perspective_scores[row.name]
+        if persp[0] > persp[1]:
+            color = "background-color: rgba(231, 76, 60, 0.18)"
+        elif persp[0] < persp[1]:
+            color = "background-color: rgba(52, 152, 219, 0.18)"
+        else:
+            color = "background-color: rgba(149, 165, 166, 0.18)"
+        return [color] * len(row)
 
-    with st.spinner(f"Fetching all-time Understat history for {len(squad)} players..."):
-        parallel_map(_prefetch_understat, [p for _, p in squad.iterrows()])
-        for _, p in squad.iterrows():
-            own_team_understat = home_understat if p["team"] == home_id else away_understat
-            opponent_name = away_understat if p["team"] == home_id else home_understat
-            try:
-                understat_id = find_player_id(p["full_name"], own_team_understat, web_name=p["web_name"])
-                all_matches = get_player_matches(understat_id) if understat_id else []
-            except requests.RequestException:
-                unmatched.append(p["full_name"])
-                continue
-            if not understat_id:
-                unmatched.append(p["full_name"])
-                continue
-            vs_opponent = matches_vs_opponent(all_matches, opponent_name)
-            if not vs_opponent:
-                continue
-            goals = sum(int(m["goals"]) for m in vs_opponent)
-            assists = sum(int(m["assists"]) for m in vs_opponent)
-            if goals == 0 and assists == 0:
-                continue
-            xg = sum(float(m["xG"]) for m in vs_opponent)
-            xa = sum(float(m["xA"]) for m in vs_opponent)
-            seasons = sorted({format_season(m["season"]) for m in vs_opponent})
-            hist_rows.append(
-                {
-                    "_id": p["id"],
-                    "Player": p["web_name"],
-                    "Team": p["team_short"],
-                    "Opponent": team_short[away_id if p["team"] == home_id else home_id],
-                    "Owned %": p["selected_by_percent"],
-                    "Seasons faced": ", ".join(seasons),
-                    "Matches": len(vs_opponent),
-                    "Goals": goals,
-                    "Assists": assists,
-                    "xG": round(xg, 2),
-                    "xA": round(xa, 2),
-                }
-            )
+    st.dataframe(
+        pd.DataFrame(match_rows).style.apply(_color_outcome, axis=1), hide_index=True, width="stretch"
+    )
+    st.caption(f"🔴 {home_name} win · ⚪ Draw · 🔵 {away_name} win")
 
-    if hist_rows:
-        hist_df = pd.DataFrame(hist_rows).sort_values(["Goals", "xG"], ascending=False)
-        player_dataframe(
-            hist_df.drop(columns="_id"),
-            hist_df["_id"],
-            key="h2h_player_records",
-            hide_index=True,
-            width="stretch",
-            column_config={
-                "Team": st.column_config.TextColumn(width="small"),
-                "Opponent": st.column_config.TextColumn(width="small"),
-                "Owned %": st.column_config.NumberColumn(format="%.1f%%", width="small"),
-                "Seasons faced": st.column_config.TextColumn(width="large"),
-            },
-        )
-    else:
-        st.info("No one in the squad has a goal or assist against this opponent to show.")
+st.markdown("#### Player Records (All-Time)")
+archived = _archived_player_matches()
+hist_rows = []
+for _, p in squad.iterrows():
+    opponent_id = away_id if p["team"] == home_id else home_id
+    opp_key = team_key(team_full[opponent_id])
+    past = archived[(archived["code"] == p["code"]) & (archived["opp_key"] == opp_key)]
+    # This season's meetings, from the element summaries fetched for the section above.
+    live = [
+        h
+        for h in get_element_summary(int(p["id"]))["history"]
+        if h["opponent_team"] == opponent_id and h["minutes"] > 0
+    ]
+    meetings = len(past) + len(live)
+    if not meetings:
+        continue
+    goals = int(past["goals"].sum()) + sum(h["goals_scored"] for h in live)
+    assists = int(past["assists"].sum()) + sum(h["assists"] for h in live)
+    if goals == 0 and assists == 0:
+        continue
+    # xG/xA only exist from 2022/23; blank rather than a misleading partial total if none of the
+    # meetings have it.
+    xg_vals = list(past["xg"].dropna()) + [float(h["expected_goals"]) for h in live]
+    xa_vals = list(past["xa"].dropna()) + [float(h["expected_assists"]) for h in live]
+    seasons = sorted({format_season(s) for s in past["season"]} | ({format_season(this_season)} if live else set()))
+    hist_rows.append(
+        {
+            "_id": p["id"],
+            "Player": p["web_name"],
+            "Team": p["team_short"],
+            "Opponent": team_short[opponent_id],
+            "Owned %": p["selected_by_percent"],
+            "Seasons faced": ", ".join(seasons),
+            "Matches": meetings,
+            "Goals": goals,
+            "Assists": assists,
+            "xG": round(sum(xg_vals), 2) if xg_vals else None,
+            "xA": round(sum(xa_vals), 2) if xa_vals else None,
+        }
+    )
 
-    if unmatched:
-        with st.expander(f"{len(unmatched)} player(s) not matched on Understat"):
-            st.write(", ".join(unmatched))
+if hist_rows:
+    hist_df = pd.DataFrame(hist_rows).sort_values(["Goals", "Assists"], ascending=False)
+    player_dataframe(
+        hist_df.drop(columns="_id"),
+        hist_df["_id"],
+        key="h2h_player_records",
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Team": st.column_config.TextColumn(width="small"),
+            "Opponent": st.column_config.TextColumn(width="small"),
+            "Owned %": st.column_config.NumberColumn(format="%.1f%%", width="small"),
+            "Seasons faced": st.column_config.TextColumn(width="large"),
+            "xG": st.column_config.NumberColumn(help="Only covers meetings from 2022/23 onwards."),
+            "xA": st.column_config.NumberColumn(help="Only covers meetings from 2022/23 onwards."),
+        },
+    )
+    st.caption("Matches = Premier League appearances against the opponent since 2016/17. xG/xA only cover meetings from 2022/23 onwards.")
+else:
+    st.info("No one in the squad has a Premier League goal or assist against this opponent since 2016/17.")
