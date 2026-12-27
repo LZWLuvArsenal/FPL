@@ -6,7 +6,17 @@ import streamlit as st
 
 from src.config import render_sidebar_settings
 from src.fpl_api import get_bootstrap_static, get_fixtures
-from src.team_model import FORM_MATCHES, difficulty_bands, matchup_difficulty, project_fixture, team_form, team_rates, team_strength, venue_factors
+from src.team_model import (
+    FORM_MATCHES,
+    VENUE_FORM_WEIGHT,
+    MatchupModel,
+    difficulty_bands,
+    project_fixture,
+    team_match_log,
+    team_rates,
+    team_strength,
+    venue_factors,
+)
 from src.utils import FDR_STYLES, current_event, next_event, teams_df
 
 st.set_page_config(page_title="Fixture Planner - FPL Dashboard", page_icon="⚽", layout="wide")
@@ -36,7 +46,7 @@ if finished_events:
     )
 xgf_rate, xgc_rate = team_rates(bootstrap, fixtures, finished_events, form_window)
 venue = venue_factors(fixtures)
-form = team_form(bootstrap, fixtures)
+match_log = team_match_log(bootstrap, fixtures)
 has_projections = bool(xgf_rate and xgc_rate)
 
 # team_id -> gw -> [{"opp", "home", "diff", "xg", "xga", "cs"}, ...] — the one place fixtures and
@@ -49,18 +59,13 @@ for f in fixtures:
         (f["team_h"], f["team_a"], True, f["team_h_difficulty"]),
         (f["team_a"], f["team_h"], False, f["team_a_difficulty"]),
     ]:
-        game = {"opp": team_names.get(opp_id, "?"), "home": is_home, "diff": diff}
+        game = {"opp": team_names.get(opp_id, "?"), "opp_id": opp_id, "home": is_home, "diff": diff}
         if has_projections:
             proj = project_fixture(team_id, opp_id, xgf_rate, xgc_rate, venue, is_home)
             game.update(xg=proj["xg"], xga=proj["xga"], cs=proj["cs_prob"])
-        game["my_raw"] = matchup_difficulty(team_id, opp_id, form, venue, is_home)
         team_games[team_id][f["event"]].append(game)
 
-# Rank every fixture in the window into fifths for the "My difficulty" tab (1 = easiest fifth).
-_rated = [g for gws in team_games.values() for games in gws.values() for g in games if g["my_raw"] is not None]
-for g, band in zip(_rated, difficulty_bands([g["my_raw"] for g in _rated])):
-    g["my_diff"] = band
-has_my_difficulty = bool(_rated)
+has_my_difficulty = any(match_log.values())
 
 FDR_COLORS = FDR_STYLES
 
@@ -260,6 +265,33 @@ def _my_games(team_id):
 
 if has_my_difficulty:
     with tabs["My difficulty"]:
+        venue_weight = st.slider(
+            f"Weight on last {FORM_MATCHES} home/away games (the rest is last {FORM_MATCHES} games overall)",
+            0,
+            100,
+            int(VENUE_FORM_WEIGHT * 100),
+            step=10,
+            format="%d%%",
+            help="How much of each side's rating comes from its form at this fixture's venue (last "
+            f"{FORM_MATCHES} home matches for the home side, last {FORM_MATCHES} away matches for the away "
+            f"side) versus its last {FORM_MATCHES} matches overall. 0% ignores venue form; 100% uses only it.",
+        ) / 100
+        model = MatchupModel(match_log, venue, venue_weight=venue_weight)
+        st.caption(
+            f"Each side's score: **{100 - venue_weight * 100:.0f}%** last {FORM_MATCHES} games overall + "
+            f"**{venue_weight * 100:.0f}%** last {FORM_MATCHES} home games (home side) or away games (away side)."
+        )
+        # Rate every fixture in the window, then rank them into fifths (1 = easiest fifth).
+        rated = []
+        for team_id, gws in team_games.items():
+            for games in gws.values():
+                for g in games:
+                    g.pop("my_diff", None)
+                    g["my_raw"] = model.difficulty(team_id, g["opp_id"], g["home"])
+                    if g["my_raw"] is not None:
+                        rated.append(g)
+        for g, band in zip(rated, difficulty_bands([g["my_raw"] for g in rated])):
+            g["my_diff"] = band
         render_grid(
             "mydiff",
             cell_text=lambda g: f"{_venue(g)}\n{g['my_raw']:+.2f}" if "my_diff" in g else _venue(g),
@@ -271,16 +303,24 @@ if has_my_difficulty:
         )
         _legend(FDR_COLORS, ["1 Easiest fifth", "2", "3", "4", "5 Hardest fifth"])
         st.caption(
-            f"A matchup rating from both sides' last {FORM_MATCHES} matches: **form** (average league points "
-            "per match), **xG** per match and **xGC** per match. Each is turned into a z-score against the "
-            "league, and a team's strength is (form + xG − xGC) ÷ 3. The number in each cell is the "
-            "opponent's strength minus your team's: 0 is an even match, positive is harder, negative easier. "
-            f"Home/away is included (the home side's xG ×{venue[0]:.2f} and xGC ÷{venue[0]:.2f}, the away side's "
-            "the reverse). Colours rank every fixture in the window into fifths, so there are always as many "
+            f"A matchup rating from both sides' recent **form** (average league points per match), **xG** per "
+            "match and **xGC** per match. Each is turned into a z-score against the league, and a strength is "
+            f"(form + xG − xGC) ÷ 3. A team's strength for a fixture blends its last {FORM_MATCHES} matches "
+            f"overall with its last {FORM_MATCHES} at that venue (home side: home matches, scored against every "
+            "team's home form; away side: away matches, against every team's away form), mixed by the slider "
+            f"above. League-wide home advantage is added on the overall part (the home side's xG ×{venue[0]:.2f} "
+            f"and xGC ÷{venue[0]:.2f}, the away side's the reverse). The number in each cell is the opponent's "
+            "strength minus your team's: 0 is an even match, positive is harder, negative easier. Colours rank every fixture in the window into fifths, so there are always as many "
             "1s as 5s — it says which fixtures are easier than others, not how easy they are in absolute terms."
         )
         with st.expander(f"Team form — last {FORM_MATCHES} matches"):
-            strength = team_strength(form)
+            views = {
+                "Overall": (model.overall, team_strength(model.overall)),
+                "Home": (model.home, model.home_strength),
+                "Away": (model.away, model.away_strength),
+            }
+            view = st.radio("Matches", list(views), horizontal=True, key="form_view")
+            view_form, view_strength = views[view]
             form_rows = [
                 {
                     "Team": team_names.get(tid, "?"),
@@ -288,9 +328,9 @@ if has_my_difficulty:
                     "Form (pts/match)": f["form"],
                     "xG / match": f["xg"],
                     "xGC / match": f["xgc"],
-                    "Strength": strength[tid],
+                    "Strength": view_strength[tid],
                 }
-                for tid, f in form.items()
+                for tid, f in view_form.items()
             ]
             form_df = pd.DataFrame(form_rows).sort_values("Strength", ascending=False)
             st.dataframe(
@@ -299,8 +339,9 @@ if has_my_difficulty:
                 width="stretch",
             )
             st.caption(
-                "Results are oldest → newest. Strength is before any home/away adjustment. xG and xGC are split "
-                "by gameweek in FPL's data, so if a double gameweek falls on the cut-off, both of its games are counted."
+                "Results are oldest → newest. Strength is before the league-wide home/away adjustment; Home and "
+                "Away strengths are measured against every team's form at that same venue. FPL only splits xG "
+                "by gameweek, so in a double gameweek each game gets half of that week's xG and xGC."
             )
 
 if has_projections:

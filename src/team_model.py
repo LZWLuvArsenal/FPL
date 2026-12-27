@@ -164,6 +164,7 @@ def project_fixture(team_id: int, opp_id: int, xgf: dict, xgc: dict, venue: tupl
 
 
 FORM_MATCHES = 5
+VENUE_FORM_WEIGHT = 0.5
 
 
 def _team_event_xg(bootstrap: dict, events: set[int]) -> dict[tuple[int, int], tuple[float, float]]:
@@ -185,39 +186,54 @@ def _team_event_xg(bootstrap: dict, events: set[int]) -> dict[tuple[int, int], t
     return {k: (v[0], v[1]) for k, v in out.items()}
 
 
-def team_form(bootstrap: dict, fixtures: list[dict], n_matches: int = FORM_MATCHES) -> dict[int, dict]:
-    """Each team's last `n_matches` finished matches: {team_id: {"form", "xg", "xgc", "games", "results"}}.
+def team_match_log(bootstrap: dict, fixtures: list[dict]) -> dict[int, list[dict]]:
+    """Every finished match per team, oldest first: {team_id: [{"event", "home", "pts", "xg", "xgc"}, ...]}.
 
-    form = average league points per match (W 3, D 1, L 0). xG / xGC per match come from the same player
-    data as team_rates, which FPL only splits by gameweek, not by game — so when a double gameweek
-    straddles the cut-off, that whole gameweek is counted (xG is then averaged over its true game count).
+    FPL's player data only splits xG by gameweek, not by game, so in a double gameweek each game gets
+    an even share of that gameweek's xG / xGC.
     """
     played = sorted(
         (f for f in fixtures if f["finished"] and f["event"] and f["team_h_score"] is not None and f["team_a_score"] is not None),
         key=lambda f: (f["event"], f.get("kickoff_time") or ""),
     )
-    per_team: dict[int, list[tuple[int, int, int]]] = {t["id"]: [] for t in bootstrap["teams"]}  # (event, scored, conceded)
+    log: dict[int, list[dict]] = {t["id"]: [] for t in bootstrap["teams"]}
     for f in played:
-        per_team.setdefault(f["team_h"], []).append((f["event"], f["team_h_score"], f["team_a_score"]))
-        per_team.setdefault(f["team_a"], []).append((f["event"], f["team_a_score"], f["team_h_score"]))
+        for tid, home, scored, conceded in [
+            (f["team_h"], True, f["team_h_score"], f["team_a_score"]),
+            (f["team_a"], False, f["team_a_score"], f["team_h_score"]),
+        ]:
+            pts = 3 if scored > conceded else 1 if scored == conceded else 0
+            log.setdefault(tid, []).append({"event": f["event"], "home": home, "pts": pts})
+    games_in_event = {}
+    for tid, games in log.items():
+        for g in games:
+            games_in_event[(tid, g["event"])] = games_in_event.get((tid, g["event"]), 0) + 1
+    event_xg = _team_event_xg(bootstrap, {ev for _tid, ev in games_in_event})
+    for tid, games in log.items():
+        for g in games:
+            xg, xgc = event_xg.get((tid, g["event"]), (0.0, 0.0))
+            n = games_in_event[(tid, g["event"])]
+            g["xg"], g["xgc"] = xg / n, xgc / n
+    return log
 
-    recent = {tid: games[-n_matches:] for tid, games in per_team.items() if games}
-    xg_events = {tid: {ev for ev, _s, _c in games} for tid, games in recent.items()}
-    event_xg = _team_event_xg(bootstrap, set().union(*xg_events.values()) if xg_events else set())
 
+def team_form(match_log: dict[int, list[dict]], n_matches: int = FORM_MATCHES, venue: str | None = None) -> dict[int, dict]:
+    """Each team's last `n_matches` matches — all of them, or only "home" / "away" ones:
+    {team_id: {"form", "xg", "xgc", "games", "results"}}. form = average league points per match."""
     out = {}
-    for tid, games in recent.items():
-        pts = [3 if s > c else 1 if s == c else 0 for _ev, s, c in games]
-        evs = xg_events[tid]
-        xg_games = sum(1 for ev, _s, _c in per_team[tid] if ev in evs)
-        xg = sum(event_xg.get((tid, ev), (0.0, 0.0))[0] for ev in evs)
-        xgc = sum(event_xg.get((tid, ev), (0.0, 0.0))[1] for ev in evs)
+    for tid, games in match_log.items():
+        if venue is not None:
+            games = [g for g in games if g["home"] == (venue == "home")]
+        games = games[-n_matches:]
+        if not games:
+            continue
+        n = len(games)
         out[tid] = {
-            "form": sum(pts) / len(pts),
-            "xg": xg / xg_games,
-            "xgc": xgc / xg_games,
-            "games": len(games),
-            "results": "".join("W" if p == 3 else "D" if p == 1 else "L" for p in pts),
+            "form": sum(g["pts"] for g in games) / n,
+            "xg": sum(g["xg"] for g in games) / n,
+            "xgc": sum(g["xgc"] for g in games) / n,
+            "games": n,
+            "results": "".join("W" if g["pts"] == 3 else "D" if g["pts"] == 1 else "L" for g in games),
         }
     return out
 
@@ -230,8 +246,8 @@ def _z_stats(values: list[float]) -> tuple[float, float]:
 
 def team_strength(form: dict[int, dict], venue_mult: dict[int, float] | None = None) -> dict[int, float]:
     """Strength = average of the z-scores of form, xG per match and (minus) xGC per match, measured
-    against the league. `venue_mult` optionally scales a team's xG by m and its xGC by 1/m first (used
-    for a single fixture's home/away view); the league mean/spread stay those of the unadjusted figures."""
+    against the other teams in `form`. `venue_mult` optionally scales a team's xG by m and its xGC by
+    1/m first (a single fixture's home/away view); the mean/spread stay those of the unadjusted figures."""
     stats = {k: _z_stats([f[k] for f in form.values()]) for k in ("form", "xg", "xgc")}
     out = {}
     for tid, f in form.items():
@@ -241,15 +257,39 @@ def team_strength(form: dict[int, dict], venue_mult: dict[int, float] | None = N
     return out
 
 
-def matchup_difficulty(team_id: int, opp_id: int, form: dict[int, dict], venue: tuple[float, float], is_home: bool) -> float | None:
-    """Opponent's strength minus the team's own, each adjusted for who's at home. Higher = harder;
-    0 = an even match. None when either side has no finished games yet."""
-    if team_id not in form or opp_id not in form:
-        return None
-    home_m, away_m = venue
-    mult = {team_id: home_m if is_home else away_m, opp_id: away_m if is_home else home_m}
-    strength = team_strength(form, mult)
-    return strength[opp_id] - strength[team_id]
+class MatchupModel:
+    """Fixture difficulty from recent form.
+
+    A team's strength for a fixture blends its overall form (last n matches, with the league-wide
+    home/away multiplier applied) and its venue form (last n home or away matches, z-scored against
+    every team's form at that same venue — so it says how good a side is at home *as a home side*,
+    and the general home advantage isn't counted twice). `venue_weight` is the venue form's share.
+    """
+
+    def __init__(self, match_log: dict[int, list[dict]], venue: tuple[float, float], n_matches: int = FORM_MATCHES,
+                 venue_weight: float = VENUE_FORM_WEIGHT):
+        self.venue = venue
+        self.venue_weight = venue_weight
+        self.overall = team_form(match_log, n_matches)
+        self.home = team_form(match_log, n_matches, "home")
+        self.away = team_form(match_log, n_matches, "away")
+        self.home_strength = team_strength(self.home) if self.home else {}
+        self.away_strength = team_strength(self.away) if self.away else {}
+
+    def strength(self, team_id: int, is_home: bool, overall_strength: dict[int, float]) -> float:
+        venue_s = (self.home_strength if is_home else self.away_strength).get(team_id)
+        if venue_s is None:  # no games at this venue yet
+            return overall_strength[team_id]
+        return (1 - self.venue_weight) * overall_strength[team_id] + self.venue_weight * venue_s
+
+    def difficulty(self, team_id: int, opp_id: int, is_home: bool) -> float | None:
+        """Opponent's strength minus the team's own. Higher = harder, 0 = even. None without data."""
+        if team_id not in self.overall or opp_id not in self.overall:
+            return None
+        home_m, away_m = self.venue
+        mult = {team_id: home_m if is_home else away_m, opp_id: away_m if is_home else home_m}
+        overall = team_strength(self.overall, mult)
+        return self.strength(opp_id, not is_home, overall) - self.strength(team_id, is_home, overall)
 
 
 def difficulty_bands(values: list[float]) -> list[int]:
