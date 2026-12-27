@@ -161,3 +161,101 @@ def project_fixture(team_id: int, opp_id: int, xgf: dict, xgc: dict, venue: tupl
         m = project_match(opp_id, team_id, xgf, xgc, venue)
         xg, xga = m["xg_away"], m["xg_home"]
     return {"xg": xg, "xga": xga, "cs_prob": math.exp(-xga)}
+
+
+FORM_MATCHES = 5
+
+
+def _team_event_xg(bootstrap: dict, events: set[int]) -> dict[tuple[int, int], tuple[float, float]]:
+    """{(team_id, event): (xG for, xG conceded)} summed over that gameweek's games (see team_rates)."""
+    id_to_team = {e["id"]: e["team"] for e in bootstrap["elements"]}
+    pos_names = {p["id"]: p["singular_name_short"] for p in bootstrap["element_types"]}
+    id_to_pos = {e["id"]: pos_names[e["element_type"]] for e in bootstrap["elements"]}
+    out: dict[tuple[int, int], list[float]] = {}
+    for ev in sorted(events):
+        for el in get_event_live(ev)["elements"]:
+            stats = el["stats"]
+            team = id_to_team.get(el["id"])
+            if stats["minutes"] <= 0 or team is None:
+                continue
+            row = out.setdefault((team, ev), [0.0, 0.0])
+            row[0] += float(stats["expected_goals"])
+            if id_to_pos[el["id"]] == "GKP":
+                row[1] += float(stats["expected_goals_conceded"])
+    return {k: (v[0], v[1]) for k, v in out.items()}
+
+
+def team_form(bootstrap: dict, fixtures: list[dict], n_matches: int = FORM_MATCHES) -> dict[int, dict]:
+    """Each team's last `n_matches` finished matches: {team_id: {"form", "xg", "xgc", "games", "results"}}.
+
+    form = average league points per match (W 3, D 1, L 0). xG / xGC per match come from the same player
+    data as team_rates, which FPL only splits by gameweek, not by game — so when a double gameweek
+    straddles the cut-off, that whole gameweek is counted (xG is then averaged over its true game count).
+    """
+    played = sorted(
+        (f for f in fixtures if f["finished"] and f["event"] and f["team_h_score"] is not None and f["team_a_score"] is not None),
+        key=lambda f: (f["event"], f.get("kickoff_time") or ""),
+    )
+    per_team: dict[int, list[tuple[int, int, int]]] = {t["id"]: [] for t in bootstrap["teams"]}  # (event, scored, conceded)
+    for f in played:
+        per_team.setdefault(f["team_h"], []).append((f["event"], f["team_h_score"], f["team_a_score"]))
+        per_team.setdefault(f["team_a"], []).append((f["event"], f["team_a_score"], f["team_h_score"]))
+
+    recent = {tid: games[-n_matches:] for tid, games in per_team.items() if games}
+    xg_events = {tid: {ev for ev, _s, _c in games} for tid, games in recent.items()}
+    event_xg = _team_event_xg(bootstrap, set().union(*xg_events.values()) if xg_events else set())
+
+    out = {}
+    for tid, games in recent.items():
+        pts = [3 if s > c else 1 if s == c else 0 for _ev, s, c in games]
+        evs = xg_events[tid]
+        xg_games = sum(1 for ev, _s, _c in per_team[tid] if ev in evs)
+        xg = sum(event_xg.get((tid, ev), (0.0, 0.0))[0] for ev in evs)
+        xgc = sum(event_xg.get((tid, ev), (0.0, 0.0))[1] for ev in evs)
+        out[tid] = {
+            "form": sum(pts) / len(pts),
+            "xg": xg / xg_games,
+            "xgc": xgc / xg_games,
+            "games": len(games),
+            "results": "".join("W" if p == 3 else "D" if p == 1 else "L" for p in pts),
+        }
+    return out
+
+
+def _z_stats(values: list[float]) -> tuple[float, float]:
+    s = pd.Series(values, dtype=float)
+    std = float(s.std(ddof=0))
+    return float(s.mean()), (std if std > 0 else 1.0)
+
+
+def team_strength(form: dict[int, dict], venue_mult: dict[int, float] | None = None) -> dict[int, float]:
+    """Strength = average of the z-scores of form, xG per match and (minus) xGC per match, measured
+    against the league. `venue_mult` optionally scales a team's xG by m and its xGC by 1/m first (used
+    for a single fixture's home/away view); the league mean/spread stay those of the unadjusted figures."""
+    stats = {k: _z_stats([f[k] for f in form.values()]) for k in ("form", "xg", "xgc")}
+    out = {}
+    for tid, f in form.items():
+        m = (venue_mult or {}).get(tid, 1.0)
+        z = {k: (v - stats[k][0]) / stats[k][1] for k, v in (("form", f["form"]), ("xg", f["xg"] * m), ("xgc", f["xgc"] / m))}
+        out[tid] = (z["form"] + z["xg"] - z["xgc"]) / 3
+    return out
+
+
+def matchup_difficulty(team_id: int, opp_id: int, form: dict[int, dict], venue: tuple[float, float], is_home: bool) -> float | None:
+    """Opponent's strength minus the team's own, each adjusted for who's at home. Higher = harder;
+    0 = an even match. None when either side has no finished games yet."""
+    if team_id not in form or opp_id not in form:
+        return None
+    home_m, away_m = venue
+    mult = {team_id: home_m if is_home else away_m, opp_id: away_m if is_home else home_m}
+    strength = team_strength(form, mult)
+    return strength[opp_id] - strength[team_id]
+
+
+def difficulty_bands(values: list[float]) -> list[int]:
+    """Maps raw difficulty scores to 1 (easiest fifth) .. 5 (hardest fifth) by percentile."""
+    s = pd.Series(values, dtype=float)
+    if s.empty:
+        return []
+    pct = s.rank(pct=True, method="average")
+    return [min(5, int(math.ceil(p * 5 - 1e-9))) or 1 for p in pct]

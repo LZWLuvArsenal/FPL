@@ -6,7 +6,7 @@ import streamlit as st
 
 from src.config import render_sidebar_settings
 from src.fpl_api import get_bootstrap_static, get_fixtures
-from src.team_model import project_fixture, team_rates, venue_factors
+from src.team_model import FORM_MATCHES, difficulty_bands, matchup_difficulty, project_fixture, team_form, team_rates, team_strength, venue_factors
 from src.utils import FDR_STYLES, current_event, next_event, teams_df
 
 st.set_page_config(page_title="Fixture Planner - FPL Dashboard", page_icon="⚽", layout="wide")
@@ -36,6 +36,7 @@ if finished_events:
     )
 xgf_rate, xgc_rate = team_rates(bootstrap, fixtures, finished_events, form_window)
 venue = venue_factors(fixtures)
+form = team_form(bootstrap, fixtures)
 has_projections = bool(xgf_rate and xgc_rate)
 
 # team_id -> gw -> [{"opp", "home", "diff", "xg", "xga", "cs"}, ...] — the one place fixtures and
@@ -52,7 +53,14 @@ for f in fixtures:
         if has_projections:
             proj = project_fixture(team_id, opp_id, xgf_rate, xgc_rate, venue, is_home)
             game.update(xg=proj["xg"], xga=proj["xga"], cs=proj["cs_prob"])
+        game["my_raw"] = matchup_difficulty(team_id, opp_id, form, venue, is_home)
         team_games[team_id][f["event"]].append(game)
+
+# Rank every fixture in the window into fifths for the "My difficulty" tab (1 = easiest fifth).
+_rated = [g for gws in team_games.values() for games in gws.values() for g in games if g["my_raw"] is not None]
+for g, band in zip(_rated, difficulty_bands([g["my_raw"] for g in _rated])):
+    g["my_diff"] = band
+has_my_difficulty = bool(_rated)
 
 FDR_COLORS = FDR_STYLES
 
@@ -225,10 +233,11 @@ def render_rotation_pairs():
     )
 
 
-tab_names = ["Fixture difficulty"] + (["Projected xG", "Clean sheet odds", "Rotation pairs"] if has_projections else [])
-tabs = st.tabs(tab_names)
+tab_names = ["Fixture difficulty"] + (["My difficulty"] if has_my_difficulty else [])
+tab_names += ["Projected xG", "Clean sheet odds", "Rotation pairs"] if has_projections else []
+tabs = dict(zip(tab_names, st.tabs(tab_names)))
 
-with tabs[0]:
+with tabs["Fixture difficulty"]:
     render_grid(
         "fdr",
         cell_text=_venue,
@@ -245,8 +254,57 @@ with tabs[0]:
         "sort by difficulty since the cells show opponent names, not numbers."
     )
 
+def _my_games(team_id):
+    return [g for g in all_games(team_id) if "my_diff" in g]
+
+
+if has_my_difficulty:
+    with tabs["My difficulty"]:
+        render_grid(
+            "mydiff",
+            cell_text=lambda g: f"{_venue(g)}\n{g['my_raw']:+.2f}" if "my_diff" in g else _venue(g),
+            cell_value=lambda games: _mean([g["my_diff"] for g in games if "my_diff" in g]),
+            color_fn=lambda v, _all: fdr_color(v, _all) if not pd.isna(v) else "",
+            summaries={"Avg Difficulty": (lambda t: _mean([g["my_diff"] for g in _my_games(t)]), True)},
+            default_sort="Avg Difficulty",
+            number_formats={"Avg Difficulty": "{:.2f}"},
+        )
+        _legend(FDR_COLORS, ["1 Easiest fifth", "2", "3", "4", "5 Hardest fifth"])
+        st.caption(
+            f"A matchup rating from both sides' last {FORM_MATCHES} matches: **form** (average league points "
+            "per match), **xG** per match and **xGC** per match. Each is turned into a z-score against the "
+            "league, and a team's strength is (form + xG − xGC) ÷ 3. The number in each cell is the "
+            "opponent's strength minus your team's: 0 is an even match, positive is harder, negative easier. "
+            f"Home/away is included (the home side's xG ×{venue[0]:.2f} and xGC ÷{venue[0]:.2f}, the away side's "
+            "the reverse). Colours rank every fixture in the window into fifths, so there are always as many "
+            "1s as 5s — it says which fixtures are easier than others, not how easy they are in absolute terms."
+        )
+        with st.expander(f"Team form — last {FORM_MATCHES} matches"):
+            strength = team_strength(form)
+            form_rows = [
+                {
+                    "Team": team_names.get(tid, "?"),
+                    "Results": f["results"],
+                    "Form (pts/match)": f["form"],
+                    "xG / match": f["xg"],
+                    "xGC / match": f["xgc"],
+                    "Strength": strength[tid],
+                }
+                for tid, f in form.items()
+            ]
+            form_df = pd.DataFrame(form_rows).sort_values("Strength", ascending=False)
+            st.dataframe(
+                form_df.style.format({"Form (pts/match)": "{:.2f}", "xG / match": "{:.2f}", "xGC / match": "{:.2f}", "Strength": "{:+.2f}"}),
+                hide_index=True,
+                width="stretch",
+            )
+            st.caption(
+                "Results are oldest → newest. Strength is before any home/away adjustment. xG and xGC are split "
+                "by gameweek in FPL's data, so if a double gameweek falls on the cut-off, both of its games are counted."
+            )
+
 if has_projections:
-    with tabs[1]:
+    with tabs["Projected xG"]:
         render_grid(
             "xg",
             cell_text=lambda g: f"{_venue(g)}\nxG {g['xg']:.1f}",
@@ -262,7 +320,7 @@ if has_projections:
             "the gameweeks shown (doubles count twice). Each cell is coloured by how its xG ranks among every "
             "cell in the table: the top fifth is green, the bottom fifth red."
         )
-    with tabs[2]:
+    with tabs["Clean sheet odds"]:
         render_grid(
             "cs",
             cell_text=lambda g: f"{_venue(g)}\nCS {g['cs']:.0%}",
@@ -282,7 +340,7 @@ if has_projections:
             "Each cell is coloured by how its chance ranks among every cell in the table: the top fifth is "
             "green, the bottom fifth red."
         )
-    with tabs[3]:
+    with tabs["Rotation pairs"]:
         render_rotation_pairs()
     st.caption(
         "**How the projections work:** built like the Recommendations page's points model — each side's own "
